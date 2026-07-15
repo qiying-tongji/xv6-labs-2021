@@ -303,6 +303,8 @@ fork(void)
 
   safestrcpy(np->name, p->name, sizeof(p->name));
 
+  np->trace_mask = p->trace_mask;
+
   pid = np->pid;
 
   release(&np->lock);
@@ -654,3 +656,20 @@ procdump(void)
     printf("\n");
   }
 }
+
+uint64
+get_proc_count(void)
+{
+    struct proc *p;
+    uint64 count = 0;
+    
+    for (p = proc; p < &proc[NPROC]; p++) {
+        acquire(&p->lock);
+        if (p->state != UNUSED) {
+            count++;
+        }
+        release(&p->lock);
+    }
+    return count;
+}
+
