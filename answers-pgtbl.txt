@@ -1,0 +1,17 @@
+1. Which other xv6 system call(s) could be made faster using this shared page? Explain how.
+
+The getpid() system call can be sped up by sharing a read-only page containing the PID between kernel and userspace. Other system calls that could benefit from this optimization include:
+- getppid() (if implemented): returns parent process ID
+- uptime(): could share a read-only timestamp
+These system calls only return a small piece of information that changes infrequently, making them good candidates for the shared page optimization.
+
+2. Explain the output of vmprint in terms of Fig 3-4 from the text. What does page 0 contain? What is in page 2? When running in user mode, could the process read/write the memory mapped by page 1? What does the third to last page contain?
+
+Page 0 (virtual address 0x0): Contains the user text (code) segment of the process.
+Page 2: Contains the user data segment (initialized data and heap).
+Page 1 (at address 0x1000): This is the guard page or stack page. When running in user mode, the process cannot write to page 1 if it is mapped as read-only (PTE_R without PTE_W).
+The third to last page (at address TRAPFRAME): Contains the trapframe, used for saving process state during system calls. It is only accessible in kernel mode.
+
+3. What are the access bits (PTE_A) used for in the pgaccess system call?
+
+The PTE_A (Accessed) bit is set by the RISC-V hardware whenever a page is read or written. In the pgaccess system call, we check these bits to determine which pages have been accessed since the last check. After reading the bits, we clear them so that future calls can detect new accesses. This is useful for garbage collectors and memory management systems that need to track page usage patterns.

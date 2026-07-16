@@ -29,6 +29,7 @@ int connect(uint32, uint16, uint16);
 #endif
 #ifdef LAB_PGTBL
 int pgaccess(void *base, int len, void *mask);
+int pgaccess(void *base, int npages, void *mask);
 // usyscall region
 int ugetpid(void);
 #endif
