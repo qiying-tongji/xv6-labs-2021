@@ -300,31 +300,29 @@ uvmfree(pagetable_t pagetable, uint64 sz)
 int
 uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 {
-  pte_t *pte;
-  uint64 pa, i;
-  uint flags;
-  char *mem;
+    pte_t *pte;
+    uint64 pa, i;
+    uint64 flags;
 
-  for(i = 0; i < sz; i += PGSIZE){
-    if((pte = walk(old, i, 0)) == 0)
-      panic("uvmcopy: pte should exist");
-    if((*pte & PTE_V) == 0)
-      panic("uvmcopy: page not present");
-    pa = PTE2PA(*pte);
-    flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
-      goto err;
+    for(i = 0; i < sz; i += PGSIZE) {
+        if((pte = walk(old, i, 0)) == 0)
+            panic("uvmcopy: pte should exist");
+        if((*pte & PTE_V) == 0)
+            panic("uvmcopy: page not present");
+        pa = PTE2PA(*pte);
+        flags = PTE_FLAGS(*pte);
+        flags &= ~PTE_W;
+        flags |= PTE_COW;
+        *pte = PA2PTE(pa) | flags;
+        if(mappages(new, i, PGSIZE, pa, flags) != 0) {
+            goto err;
+        }
+        incref(pa);
     }
-  }
-  return 0;
-
- err:
-  uvmunmap(new, 0, i / PGSIZE, 1);
-  return -1;
+    return 0;
+err:
+    uvmunmap(new, 0, i / PGSIZE, 1);
+    return -1;
 }
 
 // mark a PTE invalid for user access.
@@ -346,25 +344,55 @@ uvmclear(pagetable_t pagetable, uint64 va)
 int
 copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
 {
-  uint64 n, va0, pa0;
+    uint64 n, va0, pa0;
+    pte_t *pte;
 
-  while(len > 0){
-    va0 = PGROUNDDOWN(dstva);
-    pa0 = walkaddr(pagetable, va0);
-    if(pa0 == 0)
-      return -1;
-    n = PGSIZE - (dstva - va0);
-    if(n > len)
-      n = len;
-    memmove((void *)(pa0 + (dstva - va0)), src, n);
+    while(len > 0){
+        va0 = PGROUNDDOWN(dstva);
+        if(va0 >= MAXVA)
+            return -1;
+        pte = walk(pagetable, va0, 0);
+        if(pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0)
+            return -1;
+        
+        // 如果是 COW 页，先处理
+        if (*pte & PTE_COW) {
+            // 模拟页错误处理（简化）
+            struct proc *p = myproc();
+            uint64 pa = PTE2PA(*pte);
+            if (getref(pa) == 1) {
+                *pte |= PTE_W;
+                *pte &= ~PTE_COW;
+            } else {
+                char *mem = kalloc();
+                if (mem == 0) return -1;
+                memmove(mem, (char*)pa, PGSIZE);
+                uint64 new_pa = (uint64)mem;
+                uint64 flags = PTE_FLAGS(*pte);
+                flags |= PTE_W;
+                flags &= ~PTE_COW;
+                kfree((void*)pa);
+                uvmunmap(pagetable, va0, 1, 0);
+                if (mappages(pagetable, va0, PGSIZE, new_pa, flags) != 0) {
+                    kfree(mem);
+                    return -1;
+                }
+                pte = walk(pagetable, va0, 0);
+            }
+        }
+        
+        pa0 = PTE2PA(*pte);
+        n = PGSIZE - (dstva - va0);
+        if(n > len)
+            n = len;
+        memmove((void *)(pa0 + (dstva - va0)), src, n);
 
-    len -= n;
-    src += n;
-    dstva = va0 + PGSIZE;
-  }
-  return 0;
+        len -= n;
+        src += n;
+        dstva = va0 + PGSIZE;
+    }
+    return 0;
 }
-
 // Copy from user to kernel.
 // Copy len bytes to dst from virtual address srcva in a given page table.
 // Return 0 on success, -1 on error.

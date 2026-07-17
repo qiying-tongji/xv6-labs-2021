@@ -23,10 +23,35 @@ struct {
   struct run *freelist;
 } kmem;
 
+#define MAX_PAGES (PHYSTOP / PGSIZE)
+int refcount[MAX_PAGES];
+struct spinlock refcount_lock;
+
+void
+incref(uint64 pa)
+{
+    int idx = pa / PGSIZE;
+    acquire(&refcount_lock);
+    refcount[idx]++;
+    release(&refcount_lock);
+}
+
+int
+getref(uint64 pa)
+{
+    int idx = pa / PGSIZE;
+    int r;
+    acquire(&refcount_lock);
+    r = refcount[idx];
+    release(&refcount_lock);
+    return r;
+}
+
 void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
+  initlock(&refcount_lock, "refcount");
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -50,6 +75,17 @@ kfree(void *pa)
 
   if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
     panic("kfree");
+
+  acquire(&refcount_lock);
+  int idx = (uint64)pa / PGSIZE;
+  if (refcount[idx] > 0) {
+      refcount[idx]--;
+  }
+  if (refcount[idx] > 0) {
+      release(&refcount_lock);
+      return;  // 还有人引用
+  }
+  release(&refcount_lock);
 
   // Fill with junk to catch dangling refs.
   memset(pa, 1, PGSIZE);
@@ -76,7 +112,11 @@ kalloc(void)
     kmem.freelist = r->next;
   release(&kmem.lock);
 
-  if(r)
-    memset((char*)r, 5, PGSIZE); // fill with junk
+  if(r) {
+      acquire(&refcount_lock);
+      refcount[(uint64)r / PGSIZE] = 1;
+      release(&refcount_lock);
+      memset((char*)r, 5, PGSIZE);
+  }
   return (void*)r;
 }

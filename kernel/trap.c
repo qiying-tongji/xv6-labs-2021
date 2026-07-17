@@ -6,6 +6,19 @@
 #include "proc.h"
 #include "defs.h"
 
+// 添加这两个函数的定义
+int
+killed(struct proc *p)
+{
+    return p->killed;
+}
+
+void
+setkilled(struct proc *p)
+{
+    p->killed = 1;
+}
+
 struct spinlock tickslock;
 uint ticks;
 
@@ -41,19 +54,18 @@ usertrap(void)
   if((r_sstatus() & SSTATUS_SPP) != 0)
     panic("usertrap: not from user mode");
 
-  // send interrupts and exceptions to kerneltrap(),
-  // since we're now in the kernel.
+  // send interrupts and exceptions to kerneltrap()
   w_stvec((uint64)kernelvec);
 
   struct proc *p = myproc();
   
   // save user program counter.
   p->trapframe->epc = r_sepc();
-  
+
   if(r_scause() == 8){
     // system call
 
-    if(p->killed)
+    if(killed(p))
       exit(-1);
 
     // sepc points to the ecall instruction,
@@ -65,15 +77,59 @@ usertrap(void)
     intr_on();
 
     syscall();
+  } else if (r_scause() == 13 || r_scause() == 15) {
+    // COW 页错误处理
+    uint64 va = r_stval();
+    
+    // 检查地址是否有效
+    if (va >= p->sz || va >= MAXVA) {
+      p->killed = 1;
+    } else {
+      pte_t *pte = walk(p->pagetable, va, 0);
+      
+      if (pte && (*pte & PTE_COW) && (*pte & PTE_V)) {
+        uint64 pa = PTE2PA(*pte);
+        
+        if (getref(pa) == 1) {
+          // 只有一个引用，直接添加写权限
+          *pte |= PTE_W;
+          *pte &= ~PTE_COW;
+        } else {
+          // 多个引用，分配新页
+          char *mem = kalloc();
+          if (mem == 0) {
+            p->killed = 1;
+          } else {
+            memmove(mem, (char*)pa, PGSIZE);
+            uint64 new_pa = (uint64)mem;
+            uint64 flags = PTE_FLAGS(*pte);
+            flags |= PTE_W;
+            flags &= ~PTE_COW;
+            
+            // 减少旧页引用计数
+            kfree((void*)pa);
+            
+            // 取消旧映射，建立新映射
+            uvmunmap(p->pagetable, PGROUNDDOWN(va), 1, 0);
+            if (mappages(p->pagetable, PGROUNDDOWN(va), PGSIZE, new_pa, flags) != 0) {
+              kfree(mem);
+              p->killed = 1;
+            }
+          }
+        }
+      } else {
+        p->killed = 1;
+      }
+    }
   } else if((which_dev = devintr()) != 0){
     // ok
   } else {
     printf("usertrap(): unexpected scause %p pid=%d\n", r_scause(), p->pid);
     printf("            sepc=%p stval=%p\n", r_sepc(), r_stval());
-    p->killed = 1;
+    setkilled(p);
   }
 
-  if(p->killed)
+  if(killed(p))
     exit(-1);
 
   // give up the CPU if this is a timer interrupt.
