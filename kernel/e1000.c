@@ -29,8 +29,6 @@ e1000_init(uint32 *xregs)
 {
   int i;
 
-  initlock(&e1000_lock, "e1000");
-
   regs = xregs;
 
   // Reset the device
@@ -95,27 +93,67 @@ e1000_init(uint32 *xregs)
 int
 e1000_transmit(struct mbuf *m)
 {
-  //
-  // Your code here.
-  //
-  // the mbuf contains an ethernet frame; program it into
-  // the TX descriptor ring so that the e1000 sends it. Stash
-  // a pointer so that it can be freed after sending.
-  //
-  
-  return 0;
+    int idx;
+    struct tx_desc *desc;
+    
+    acquire(&e1000_lock);
+    
+    idx = regs[E1000_TDT];
+    desc = &tx_ring[idx];
+    
+    if (!(desc->status & E1000_TXD_STAT_DD)) {
+        release(&e1000_lock);
+        return -1;
+    }
+    
+    if (tx_mbufs[idx]) {
+        mbuffree(tx_mbufs[idx]);
+        tx_mbufs[idx] = 0;
+    }
+    
+    desc->addr = (uint64)m->head;
+    desc->length = m->len;
+    desc->cmd = E1000_TXD_CMD_EOP | E1000_TXD_CMD_RS;
+    desc->status = 0;
+    tx_mbufs[idx] = m;
+    
+    regs[E1000_TDT] = (idx + 1) % TX_RING_SIZE;
+    
+    release(&e1000_lock);
+    return 0;
 }
 
 static void
 e1000_recv(void)
 {
-  //
-  // Your code here.
-  //
-  // Check for packets that have arrived from the e1000
-  // Create and deliver an mbuf for each packet (using net_rx()).
-  //
+    int idx = (regs[E1000_RDT] + 1) % RX_RING_SIZE;
+    struct rx_desc *desc = &rx_ring[idx];
+    struct mbuf *m;
+    struct mbuf *new_m;
+    
+    // 中断处理在单核上执行，不需要锁
+    
+    while (desc->status & E1000_RXD_STAT_DD) {
+        m = rx_mbufs[idx];
+        m->len = desc->length;
+        net_rx(m);
+        
+        new_m = mbufalloc(0);
+        if (new_m == 0) {
+            panic("e1000_recv: mbufalloc failed");
+        }
+        
+        desc->addr = (uint64)new_m->head;
+        desc->status = 0;
+        rx_mbufs[idx] = new_m;
+        
+        idx = (idx + 1) % RX_RING_SIZE;
+        desc = &rx_ring[idx];
+    }
+    
+    regs[E1000_RDT] = (idx - 1 + RX_RING_SIZE) % RX_RING_SIZE;
 }
+
 
 void
 e1000_intr(void)
