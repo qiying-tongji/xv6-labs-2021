@@ -11,13 +11,28 @@
 #define MAX_THREAD  4
 
 
+
 struct thread {
-  char       stack[STACK_SIZE]; /* the thread's stack */
-  int        state;             /* FREE, RUNNING, RUNNABLE */
+  uint64 ra;      // 返回地址 - 偏移 0
+  uint64 sp;      // 栈指针 - 偏移 8
+  uint64 s0;      // 偏移 16
+  uint64 s1;      // 偏移 24
+  uint64 s2;      // 偏移 32
+  uint64 s3;      // 偏移 40
+  uint64 s4;      // 偏移 48
+  uint64 s5;      // 偏移 56
+  uint64 s6;      // 偏移 64
+  uint64 s7;      // 偏移 72
+  uint64 s8;      // 偏移 80
+  uint64 s9;      // 偏移 88
+  uint64 s10;     // 偏移 96
+  uint64 s11;     // 偏移 104
+  char stack[STACK_SIZE];  // 偏移 112
+  int state;               // 偏移 8304
 };
 struct thread all_thread[MAX_THREAD];
 struct thread *current_thread;
-extern void thread_switch(uint64, uint64);
+void thread_switch(struct thread*, struct thread*);
               
 void 
 thread_init(void)
@@ -29,6 +44,8 @@ thread_init(void)
   // a RUNNABLE thread.
   current_thread = &all_thread[0];
   current_thread->state = RUNNING;
+  // 初始化主线程的 sp（可选）
+  current_thread->sp = (uint64)(current_thread->stack + STACK_SIZE);
 }
 
 void 
@@ -56,12 +73,13 @@ thread_schedule(void)
 
   if (current_thread != next_thread) {         /* switch threads?  */
     next_thread->state = RUNNING;
-    t = current_thread;
+    struct thread *old = current_thread;
     current_thread = next_thread;
     /* YOUR CODE HERE
      * Invoke thread_switch to switch from t to next_thread:
      * thread_switch(??, ??);
      */
+    thread_switch(old, next_thread);
   } else
     next_thread = 0;
 }
@@ -76,6 +94,10 @@ thread_create(void (*func)())
   }
   t->state = RUNNABLE;
   // YOUR CODE HERE
+  // 设置栈指针
+  // 设置返回地址为函数入口
+  t->ra = (uint64)func;
+  t->sp = (uint64)(t->stack + STACK_SIZE);
 }
 
 void 
