@@ -8,5 +8,9 @@ struct buf {
   struct buf *prev; // LRU cache list
   struct buf *next;
   uchar data[BSIZE];
+
+  uint lastuse;   // 最后使用时间 (ticks)
+  int bucket;     // 当前所在的桶
+
 };
 
