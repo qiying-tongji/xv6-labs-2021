@@ -86,7 +86,7 @@ LD = $(TOOLPREFIX)ld
 OBJCOPY = $(TOOLPREFIX)objcopy
 OBJDUMP = $(TOOLPREFIX)objdump
 
-CFLAGS = -Wall -Werror -O -fno-omit-frame-pointer -ggdb
+CFLAGS = -Wall -Werror -Wno-infinite-recursion -O -fno-omit-frame-pointer -ggdb
 
 ifdef LAB
 LABUPPER = $(shell echo $(LAB) | tr a-z A-Z)
@@ -244,7 +244,8 @@ endif
 
 ifeq ($(LAB),fs)
 UPROGS += \
-	$U/_bigfile
+	$U/_bigfile\
+	$U/_symlinktest
 endif
 
 
@@ -290,7 +291,15 @@ endif
 FWDPORT = $(shell expr `id -u` % 5000 + 25999)
 
 QEMUOPTS = -machine virt -bios none -kernel $K/kernel -m 128M -smp $(CPUS) -nographic
+ifeq ($(LAB),fs)
+# bigfile does huge numbers of small disk writes; default QEMU cache + TCG (e.g. WSL
+# without KVM) is too slow. Use tmpfs image when available, and cache=unsafe.
+FSIMG_RUN = $(shell test -d /dev/shm && echo /dev/shm/xv6-fs.img || echo fs.img)
+QEMUOPTS += -drive file=$(FSIMG_RUN),if=none,format=raw,id=x0,cache=unsafe
+else
+FSIMG_RUN = fs.img
 QEMUOPTS += -drive file=fs.img,if=none,format=raw,id=x0
+endif
 QEMUOPTS += -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
 
 ifeq ($(LAB),net)
@@ -299,12 +308,18 @@ QEMUOPTS += -device e1000,netdev=net0,bus=pcie.0
 endif
 
 qemu: $K/kernel fs.img
+ifeq ($(LAB),fs)
+	@if [ "$(FSIMG_RUN)" != "fs.img" ]; then cp -f fs.img $(FSIMG_RUN); fi
+endif
 	$(QEMU) $(QEMUOPTS)
 
 .gdbinit: .gdbinit.tmpl-riscv
 	sed "s/:1234/:$(GDBPORT)/" < $^ > $@
 
 qemu-gdb: $K/kernel .gdbinit fs.img
+ifeq ($(LAB),fs)
+	@if [ "$(FSIMG_RUN)" != "fs.img" ]; then cp -f fs.img $(FSIMG_RUN); fi
+endif
 	@echo "*** Now run 'gdb' in another window." 1>&2
 	$(QEMU) $(QEMUOPTS) -S $(QEMUGDB)
 

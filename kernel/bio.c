@@ -102,6 +102,31 @@ bread(uint dev, uint blockno)
   return b;
 }
 
+// Return a locked zeroed buf without reading from disk.
+// Used when allocating a fresh block (old contents don't matter).
+struct buf*
+bzero_buf(uint dev, uint blockno)
+{
+  struct buf *b;
+
+  b = bget(dev, blockno);
+  memset(b->data, 0, BSIZE);
+  b->valid = 1;
+  return b;
+}
+
+// Return a locked buf without reading from disk.
+// Caller must overwrite the entire buffer before writing it out.
+struct buf*
+bget_overwrite(uint dev, uint blockno)
+{
+  struct buf *b;
+
+  b = bget(dev, blockno);
+  b->valid = 1;
+  return b;
+}
+
 // Write b's contents to disk.  Must be locked.
 void
 bwrite(struct buf *b)
