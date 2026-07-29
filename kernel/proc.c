@@ -141,6 +141,9 @@ found:
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
 
+  // Clear mmap VMAs.
+  memset(p->vma, 0, sizeof(p->vma));
+
   return p;
 }
 
@@ -301,6 +304,9 @@ fork(void)
       np->ofile[i] = filedup(p->ofile[i]);
   np->cwd = idup(p->cwd);
 
+  // Child inherits parent's mmap regions (lazy: pages filled on fault).
+  mmapdup(p, np);
+
   safestrcpy(np->name, p->name, sizeof(p->name));
 
   pid = np->pid;
@@ -343,6 +349,9 @@ exit(int status)
 
   if(p == initproc)
     panic("init exiting");
+
+  // Unmap mmap regions (write back MAP_SHARED if needed).
+  mmapunmapall(p);
 
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){

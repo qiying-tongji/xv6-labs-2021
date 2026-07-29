@@ -15,6 +15,7 @@
 #include "sleeplock.h"
 #include "file.h"
 #include "fcntl.h"
+#include "memlayout.h"
 
 // Fetch the nth word-sized system call argument as a file descriptor
 // and return both the descriptor and the corresponding struct file.
@@ -483,4 +484,241 @@ sys_pipe(void)
     return -1;
   }
   return 0;
+}
+
+// Find a VMA containing va, or 0.
+static struct vma*
+vmafind(struct proc *p, uint64 va)
+{
+  struct vma *v;
+  for(v = p->vma; v < p->vma + NVMA; v++){
+    if(v->used && va >= v->addr && va < v->addr + v->length)
+      return v;
+  }
+  return 0;
+}
+
+// Choose an unused region for a new mapping of length bytes.
+static uint64
+vmaaddr(struct proc *p, uint64 length)
+{
+  uint64 addr = 0x40000000L;
+  int conflict;
+
+  length = PGROUNDUP(length);
+  do {
+    conflict = 0;
+    for(struct vma *v = p->vma; v < p->vma + NVMA; v++){
+      if(v->used && addr < v->addr + v->length && addr + length > v->addr){
+        addr = PGROUNDUP(v->addr + v->length);
+        conflict = 1;
+        break;
+      }
+    }
+  } while(conflict);
+
+  if(addr + length > TRAPFRAME)
+    return 0;
+  return addr;
+}
+
+// Unmap [addr, addr+length); skip pages that were never faulted in.
+static void
+vma_uvmunmap(pagetable_t pagetable, uint64 addr, uint64 length, int do_free)
+{
+  uint64 a;
+  pte_t *pte;
+
+  for(a = addr; a < addr + length; a += PGSIZE){
+    if((pte = walk(pagetable, a, 0)) == 0)
+      continue;
+    if((*pte & PTE_V) == 0)
+      continue;
+    if(do_free)
+      kfree((void*)PTE2PA(*pte));
+    *pte = 0;
+  }
+}
+
+// Write back MAP_SHARED pages in [addr, addr+length) to the file.
+static void
+vma_writeback(struct proc *p, struct vma *v, uint64 addr, uint64 length)
+{
+  uint64 a;
+
+  if((v->flags & MAP_SHARED) == 0 || (v->prot & PROT_WRITE) == 0)
+    return;
+
+  for(a = addr; a < addr + length; a += PGSIZE){
+    pte_t *pte = walk(p->pagetable, a, 0);
+    if(pte == 0 || (*pte & PTE_V) == 0)
+      continue;
+    begin_op();
+    ilock(v->f->ip);
+    writei(v->f->ip, 1, a, v->offset + (a - v->addr), PGSIZE);
+    iunlock(v->f->ip);
+    end_op();
+  }
+}
+
+uint64
+sys_mmap(void)
+{
+  uint64 addr, length, offset;
+  int prot, flags, fd;
+  struct file *f;
+  struct proc *p = myproc();
+  struct vma *v;
+  uint64 va;
+
+  if(argaddr(0, &addr) < 0 || argaddr(1, &length) < 0 ||
+     argint(2, &prot) < 0 || argint(3, &flags) < 0 ||
+     argfd(4, &fd, &f) < 0 || argaddr(5, &offset) < 0)
+    return -1;
+
+  if(addr != 0 || offset != 0 || length == 0)
+    return -1;
+  if(f->type != FD_INODE || f->readable == 0)
+    return -1;
+  if((prot & PROT_WRITE) && (flags & MAP_SHARED) && f->writable == 0)
+    return -1;
+
+  length = PGROUNDUP(length);
+
+  for(v = p->vma; v < p->vma + NVMA; v++){
+    if(v->used == 0)
+      break;
+  }
+  if(v == p->vma + NVMA)
+    return -1;
+
+  if((va = vmaaddr(p, length)) == 0)
+    return -1;
+
+  v->used = 1;
+  v->addr = va;
+  v->length = length;
+  v->prot = prot;
+  v->flags = flags;
+  v->offset = offset;
+  v->f = filedup(f);
+  return va;
+}
+
+uint64
+sys_munmap(void)
+{
+  uint64 addr, length;
+  struct proc *p = myproc();
+  struct vma *v;
+
+  if(argaddr(0, &addr) < 0 || argaddr(1, &length) < 0)
+    return -1;
+  if(length == 0)
+    return -1;
+
+  length = PGROUNDUP(length);
+  if((v = vmafind(p, addr)) == 0)
+    return -1;
+
+  // Must unmap from the start, the end, or the whole region.
+  if(addr > v->addr && addr + length < v->addr + v->length)
+    return -1;
+  if(addr < v->addr || addr + length > v->addr + v->length)
+    return -1;
+
+  vma_writeback(p, v, addr, length);
+  vma_uvmunmap(p->pagetable, addr, length, 1);
+
+  if(addr == v->addr && length == v->length){
+    // whole VMA
+    fileclose(v->f);
+    v->used = 0;
+  } else if(addr == v->addr){
+    // unmap from start
+    v->addr += length;
+    v->offset += length;
+    v->length -= length;
+  } else {
+    // unmap from end
+    v->length -= length;
+  }
+  return 0;
+}
+
+// Handle a page fault at va in an mmap region. write!=0 if store fault.
+// Returns 0 on success, -1 on failure.
+int
+mmapfault(uint64 va, int write)
+{
+  struct proc *p = myproc();
+  struct vma *v;
+  char *mem;
+  uint64 va0, off;
+  int perm;
+  int n;
+
+  if((v = vmafind(p, va)) == 0)
+    return -1;
+  if(write && (v->prot & PROT_WRITE) == 0)
+    return -1;
+
+  va0 = PGROUNDDOWN(va);
+  off = v->offset + (va0 - v->addr);
+
+  if((mem = kalloc()) == 0)
+    return -1;
+  memset(mem, 0, PGSIZE);
+
+  ilock(v->f->ip);
+  n = readi(v->f->ip, 0, (uint64)mem, off, PGSIZE);
+  iunlock(v->f->ip);
+  if(n < 0){
+    kfree(mem);
+    return -1;
+  }
+
+  perm = PTE_U;
+  if(v->prot & PROT_READ)
+    perm |= PTE_R;
+  if(v->prot & PROT_WRITE)
+    perm |= PTE_W;
+  if(v->prot & PROT_EXEC)
+    perm |= PTE_X;
+  // RISC-V: writable pages should also be marked readable.
+  if(perm & PTE_W)
+    perm |= PTE_R;
+
+  if(mappages(p->pagetable, va0, PGSIZE, (uint64)mem, perm) < 0){
+    kfree(mem);
+    return -1;
+  }
+  return 0;
+}
+
+// Unmap all mmap regions for process p (used by exit).
+void
+mmapunmapall(struct proc *p)
+{
+  struct vma *v;
+  for(v = p->vma; v < p->vma + NVMA; v++){
+    if(v->used == 0)
+      continue;
+    vma_writeback(p, v, v->addr, v->length);
+    vma_uvmunmap(p->pagetable, v->addr, v->length, 1);
+    fileclose(v->f);
+    v->used = 0;
+  }
+}
+
+// Duplicate parent's VMAs into child (used by fork).
+void
+mmapdup(struct proc *parent, struct proc *child)
+{
+  for(int i = 0; i < NVMA; i++){
+    if(parent->vma[i].used){
+      child->vma[i] = parent->vma[i];
+      filedup(child->vma[i].f);
+    }
+  }
 }
